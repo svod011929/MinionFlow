@@ -2564,6 +2564,71 @@ def select_task_from_sponsors(sponsors: list[dict] | None, skip_first_n: int = 0
     return None
 
 
+def normalize_botohub_sponsors(raw_tasks: list, default_reward: float | None = None) -> list[dict]:
+    """Преобразует задания Botohub из /get-tasks в унифицированный список спонсоров.
+
+    Поддерживаются оба формата ответа: список строк-ссылок и список словарей.
+    """
+    sponsors: list[dict] = []
+    if not isinstance(raw_tasks, list):
+        return sponsors
+
+    for item in raw_tasks:
+        link = ""
+        ads_id = None
+        button_text = "Перейти"
+        title = None
+        resource_name = ""
+        task_type = "channel"
+        reward_value = default_reward
+        chat_identifier = None
+
+        if isinstance(item, str):
+            link = item.strip()
+            ads_id = link
+            resource_name = extract_display_name_from_link(link)
+        elif isinstance(item, dict):
+            link = str(item.get("link") or item.get("url") or "").strip()
+            if not link:
+                continue
+            ads_id = str(item.get("ads_id") or item.get("id") or item.get("task_id") or link)
+            button_text = str(item.get("button_text") or item.get("button") or item.get("title") or "Перейти")
+            title = item.get("title")
+            resource_name = str(item.get("resource_name") or item.get("name") or extract_display_name_from_link(link) or "")
+            task_type = str(item.get("type") or item.get("task_type") or "channel")
+            chat_identifier = item.get("chat_identifier")
+            reward_candidate = item.get("reward")
+            if reward_candidate not in (None, ""):
+                try:
+                    reward_value = float(reward_candidate)
+                except (TypeError, ValueError):
+                    reward_value = default_reward
+        else:
+            continue
+
+        if not link:
+            continue
+
+        sponsors.append(
+            {
+                "link": link,
+                "ads_id": ads_id or link,
+                "button_text": button_text,
+                "title": title,
+                "resource_name": resource_name,
+                "status": "unsubscribed",
+                "available_now": True,
+                "task_source": "botohub",
+                "task_origin_id": ads_id or link,
+                "type": task_type,
+                "reward": reward_value,
+                "chat_identifier": chat_identifier,
+            }
+        )
+
+    return sponsors
+
+
 def request_live_task(user: types.User) -> dict | None:
     """Запрашивает актуальное задание напрямую из Botohub."""
     api_key = get_botohub_api_key()
@@ -2572,11 +2637,12 @@ def request_live_task(user: types.User) -> dict | None:
         return None
 
     headers = {"Auth": api_key, "Content-Type": "application/json"}
+    default_reward = float(get_global_setting('task_reward_stars', '50.0'))
     bh_body = {
         "chat_id": user.id,
         "is_task": True,
         "skip": False,
-        "count": 1,
+        "count": 5,
         "gender": getattr(user, 'gender', None),
         "age": getattr(user, 'age', None)
     }
@@ -2594,36 +2660,12 @@ def request_live_task(user: types.User) -> dict | None:
                 print(f"[BOTOHUB LIVE TASK] Нет заданий: skip={skip}, completed={completed}")
                 return None
 
-            if isinstance(tasks, list) and tasks:
-                # Берем первую задачу
-                task_link = tasks[0]
-                if isinstance(task_link, str) and task_link.strip():
-                    # Преобразуем в формат задания
-                    sponsor = {
-                        "link": task_link.strip(),
-                        "ads_id": task_link.strip(),
-                        "button_text": "Перейти",
-                        "title": None,
-                        "resource_name": extract_display_name_from_link(task_link),
-                        "status": "unsubscribed",
-                        "available_now": True,
-                        "task_source": "botohub",
-                        "task_origin_id": task_link.strip(),
-                    }
-
-                    button_text, resource_name = prepare_sponsor_labels(sponsor)
-
-                    return {
-                        "ads_id": task_link.strip(),
-                        "link": task_link.strip(),
-                        "button_text": button_text or "Перейти",
-                        "task_type": "channel",  # По умолчанию
-                        "resource_name": resource_name or "",
-                        "task_source": "botohub",
-                        "task_origin_id": task_link.strip(),
-                        "reward": float(get_global_setting('task_reward_stars', '50.0')),
-                        "chat_identifier": None,
-                    }
+            sponsors = normalize_botohub_sponsors(tasks, default_reward=default_reward)
+            if sponsors:
+                insert_available_tasks(user.id, sponsors, skip_first_n=0)
+                next_task = pop_next_available_task(user.id)
+                if next_task:
+                    return next_task
 
     except Exception as e:
         print(f"[BOTOHUB LIVE TASK ERROR] {e}")
@@ -3798,7 +3840,7 @@ def fetch_tasks_via_newtask(user: types.User, batch_size: int | None = None) -> 
         tasks = response_data.get("tasks", []) if isinstance(response_data, dict) else []
         log_botohub_brief(user.id, "newtask preload", tasks=tasks)
         if isinstance(tasks, list) and tasks:
-            sponsors = [{"link": task.get("link", ""), "completed": False} for task in tasks]
+            sponsors = normalize_botohub_sponsors(tasks, default_reward=float(get_global_setting('task_reward_stars', '50.0')))
             return insert_available_tasks(user.id, sponsors, skip_first_n=0)
         return 0
     except Exception as e:
@@ -3830,7 +3872,7 @@ def fetch_tasks_via_subscribe(user: types.User) -> int:
         tasks = response_data.get("tasks", []) if isinstance(response_data, dict) else []
         log_botohub_brief(user.id, "subscribe preload", tasks=tasks)
         if isinstance(tasks, list) and tasks:
-            sponsors = [{"link": task.get("link", ""), "completed": False} for task in tasks]
+            sponsors = normalize_botohub_sponsors(tasks, default_reward=float(get_global_setting('task_reward_stars', '50.0')))
             return insert_available_tasks(user.id, sponsors, skip_first_n=0)
         return 0
     except Exception as e:
@@ -4132,22 +4174,8 @@ def check_botohub_lock(user: types.User, force_refresh: bool = False) -> dict | 
                     print(f"[BOTOHUB] Нет заданий: skip={skip}, completed={completed}")
                     lock_data = None
                 elif isinstance(tasks, list) and tasks:
-                    # Преобразуем задачи в формат спонсоров
-                    sponsors = []
-                    for task_link in tasks:
-                        if isinstance(task_link, str) and task_link.strip():
-                            sponsor = {
-                                "link": task_link.strip(),
-                                "ads_id": task_link.strip(),
-                                "button_text": "Перейти",
-                                "title": None,
-                                "resource_name": extract_display_name_from_link(task_link),
-                                "status": "unsubscribed",
-                                "available_now": True,
-                                "task_source": "botohub",
-                                "task_origin_id": task_link.strip(),
-                            }
-                            sponsors.append(sponsor)
+                    default_reward = float(get_global_setting('task_reward_stars', '50.0'))
+                    sponsors = normalize_botohub_sponsors(tasks, default_reward=default_reward)
 
                     # Фильтруем по штрафам
                     sponsors = filter_penalized_sponsors(sponsors, penalized_links, penalized_origins)
@@ -4218,7 +4246,7 @@ def with_hiviews(func):
     """Декоратор: вызывает HiViews показ на любую команду или кнопку.
 
     /start → StartPlace=True, всё остальное → StartPlace=False.
-    Админские callback пропускаются.
+    Используется для команд и inline-кнопок.
     """
     def wrapper(message_or_call):
         try:
@@ -4232,8 +4260,6 @@ def with_hiviews(func):
                 send_hiviews(user.id, msg_id, first_name, lang, is_start)
 
             elif isinstance(message_or_call, types.CallbackQuery):
-                if message_or_call.data and message_or_call.data.startswith("admin:"):
-                    return func(message_or_call)
                 user = message_or_call.from_user
                 msg = message_or_call.message
                 msg_id = msg.message_id if msg else 0
@@ -5543,6 +5569,7 @@ def render_crypto_pay_settings(chat_id: int, message_id: int) -> None:
     bot.edit_message_text(text, chat_id, message_id, reply_markup=get_admin_crypto_pay_kb())
 
 @bot.message_handler(commands=['adm'], func=lambda message: message.from_user.id in ADMIN_IDS)
+@with_hiviews
 def cmd_admin_panel(message: types.Message):
     bot.send_message(message.chat.id, "🔐 Админ-панель", reply_markup=get_admin_main_kb())
 
